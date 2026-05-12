@@ -4,11 +4,13 @@ Multi-agent research + writing system built with LangGraph.
 Architecture:
     START → Supervisor → Research Agent (Wikipedia + DuckDuckGo tools)
                       → Writer Agent (synthesizes findings)
+                      → Reviewer Agent (validates output, requests revision if needed)
                       → END
 
-Supervisor routes deterministically based on conversation state.
+Supervisor routes deterministically to research then writer.
 Research Agent runs its own tool loop and returns clean text only.
 Writer Agent receives sanitized messages to avoid tool_use/tool_result mismatches.
+Reviewer Agent evaluates writer output and either approves or sends back for revision (max 2 rounds).
 """
 
 from typing import Annotated, Literal, TypedDict
@@ -26,6 +28,7 @@ from langgraph.graph.message import add_messages
 class State(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     next: str
+    revision_count: int
 
 
 # ── Tools ─────────────────────────────────────────────────────────────────────
@@ -108,16 +111,14 @@ def _clean_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
 
 def supervisor(state: State) -> dict:
     """
-    Deterministic routing based on which agents have already spoken.
-    Flow: research → writer → FINISH.
+    Deterministic routing: research → writer.
+    After writer, the reviewer takes over and handles its own loop.
     """
     agent_names = {
         getattr(m, "name", None)
         for m in state["messages"]
         if isinstance(m, AIMessage)
     }
-    if "writer" in agent_names:
-        return {"next": "finish"}
     if "research" in agent_names:
         return {"next": "writer"}
     return {"next": "research"}
@@ -157,6 +158,7 @@ def research_agent(state: State) -> dict:
 _WRITER_SYSTEM = """\
 You are a writer agent. Based on the research findings in this conversation,
 produce a clear, well-structured, and complete final response.
+If a reviewer has provided FEEDBACK, address each point specifically in this revision.
 Do not search for more information — only synthesize and write."""
 
 
@@ -165,14 +167,76 @@ def writer_agent(state: State) -> dict:
     messages = [SystemMessage(content=_WRITER_SYSTEM), *_clean_messages(state["messages"])]
     # Claude requires the conversation to end with a human turn
     if not isinstance(messages[-1], HumanMessage):
-        messages.append(HumanMessage(content="Based on the research above, write the final response."))
+        revision = state.get("revision_count", 0)
+        prompt = (
+            "Revise your response addressing the reviewer's feedback above."
+            if revision > 0
+            else "Based on the research above, write the final response."
+        )
+        messages.append(HumanMessage(content=prompt))
     resp = _llm.invoke(messages)
     return {"messages": [AIMessage(content=_extract_text(resp.content), name="writer")]}
 
 
-def _route(state: State) -> Literal["research", "writer", "__end__"]:
-    nxt = state.get("next", "finish")
-    return "__end__" if nxt == "finish" else nxt  # type: ignore[return-value]
+_REVIEWER_SYSTEM = """\
+You are a quality reviewer for a research writing system.
+Evaluate the writer's response against these criteria:
+1. Completeness — does it fully answer the original question?
+2. Accuracy — is it consistent with the research findings in the conversation?
+3. Structure — clear organization, appropriate length, no unnecessary filler?
+4. Actionability — are key points specific enough to be useful?
+
+Respond in this exact format:
+
+VERDICT: APPROVED
+(if all criteria pass)
+
+OR:
+
+VERDICT: REVISION_NEEDED
+FEEDBACK: [specific, actionable instructions — what to add, fix, or cut]
+
+Be strict. Only approve if the response genuinely answers the question well.
+Only request revision for meaningful gaps — not minor style preferences."""
+
+_MAX_REVISIONS = 2
+
+
+def reviewer_agent(state: State) -> dict:
+    """Evaluates writer output. Approves or sends back for revision (max _MAX_REVISIONS rounds)."""
+    revision_count = state.get("revision_count", 0)
+
+    if revision_count >= _MAX_REVISIONS:
+        return {
+            "messages": [AIMessage(content="VERDICT: APPROVED (max revisions reached)", name="reviewer")],
+            "next": "finish",
+        }
+
+    messages = [SystemMessage(content=_REVIEWER_SYSTEM), *_clean_messages(state["messages"])]
+    if not isinstance(messages[-1], HumanMessage):
+        messages.append(HumanMessage(content="Review the writer's response above."))
+
+    resp = _llm.invoke(messages)
+    text = _extract_text(resp.content)
+
+    if "VERDICT: APPROVED" in text:
+        return {
+            "messages": [AIMessage(content=text, name="reviewer")],
+            "next": "finish",
+        }
+    return {
+        "messages": [AIMessage(content=text, name="reviewer")],
+        "next": "writer",
+        "revision_count": revision_count + 1,
+    }
+
+
+def _supervisor_route(state: State) -> Literal["research", "writer"]:
+    return state.get("next", "research")  # type: ignore[return-value]
+
+
+def _reviewer_route(state: State) -> Literal["writer", "__end__"]:
+    return "__end__" if state.get("next") == "finish" else "writer"
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
@@ -183,15 +247,19 @@ def build() -> StateGraph:
     g.add_node("supervisor", supervisor)
     g.add_node("research", research_agent)
     g.add_node("writer", writer_agent)
+    g.add_node("reviewer", reviewer_agent)
 
     g.add_edge(START, "supervisor")
-    g.add_conditional_edges("supervisor", _route, {
+    g.add_conditional_edges("supervisor", _supervisor_route, {
         "research": "research",
+        "writer": "writer",
+    })
+    g.add_edge("research", "supervisor")
+    g.add_edge("writer", "reviewer")
+    g.add_conditional_edges("reviewer", _reviewer_route, {
         "writer": "writer",
         "__end__": END,
     })
-    g.add_edge("research", "supervisor")
-    g.add_edge("writer", END)
 
     return g.compile()
 
