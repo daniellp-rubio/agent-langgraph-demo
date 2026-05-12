@@ -10,6 +10,9 @@ import os
 import sys
 from pathlib import Path
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 # Load .env before importing anything that reads env vars at module level
 _env = Path(__file__).parent / ".env"
 if _env.exists():
@@ -34,7 +37,7 @@ def run(question: str) -> None:
     print(f"  Question: {question}")
     print(_SEPARATOR)
 
-    state = {"messages": [HumanMessage(content=question)], "next": ""}
+    state = {"messages": [HumanMessage(content=question)], "next": "", "revision_count": 0}
 
     n_printed = 0  # track how many messages we've already printed
     for step in graph.stream(state, stream_mode="values"):
