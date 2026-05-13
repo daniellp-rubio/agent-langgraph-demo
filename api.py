@@ -2,18 +2,22 @@
 FastAPI server for the LangGraph multi-agent system.
 
 Endpoints:
-    POST /run     — run the full research → write → review pipeline
-    GET  /health  — liveness check
+    POST /run         — run the full pipeline, return complete result
+    POST /run/stream  — stream each agent step via Server-Sent Events
+    GET  /health      — liveness check
 
 Usage:
     uvicorn api:app --reload --port 8000
     curl -X POST http://localhost:8000/run -H "Content-Type: application/json" -d '{"question": "What is LangGraph?"}'
+    curl -N -X POST http://localhost:8000/run/stream -H "Content-Type: application/json" -d '{"question": "What is LangGraph?"}'
 """
 
+import json
 import time
-from typing import Any
+from typing import Any, AsyncGenerator
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, Field
 
@@ -41,6 +45,40 @@ class RunResponse(BaseModel):
     steps: list[AgentStep]
     revision_count: int
     duration_ms: int
+
+
+def _sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+async def _stream_graph(question: str) -> AsyncGenerator[str, None]:
+    state: dict = {
+        "messages": [HumanMessage(content=question)],
+        "next": "",
+        "revision_count": 0,
+    }
+    n_seen = 0
+    try:
+        for step in graph.stream(state, stream_mode="values"):
+            msgs = step.get("messages", [])
+            for msg in msgs[n_seen:]:
+                if isinstance(msg, AIMessage) and msg.content:
+                    agent_name = getattr(msg, "name", None) or "agent"
+                    content = msg.content if isinstance(msg.content, str) else str(msg.content)
+                    yield _sse({"agent": agent_name, "content": content})
+            n_seen = len(msgs)
+    except Exception as exc:
+        yield _sse({"error": str(exc)})
+    yield _sse({"agent": "done", "content": ""})
+
+
+@app.post("/run/stream")
+def run_stream(body: RunRequest) -> StreamingResponse:
+    return StreamingResponse(
+        _stream_graph(body.question),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/health")
