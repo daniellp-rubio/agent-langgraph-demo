@@ -92,6 +92,22 @@ Every node, tool call, and LLM invocation appears as a traceable step in LangSmi
 
 ---
 
+## Docker
+
+```bash
+docker compose up --build
+```
+
+API disponible en `http://localhost:8000`. El `.env` se carga automáticamente vía `env_file`.
+
+```bash
+# build manual
+docker build -t agent-langgraph-demo .
+docker run --env-file .env -p 8000:8000 agent-langgraph-demo
+```
+
+---
+
 ## API (FastAPI)
 
 Start the server:
@@ -139,9 +155,11 @@ Interactive docs: `http://localhost:8000/docs`
 
 ```
 agent-langgraph-demo/
-├── graph.py          # StateGraph + all nodes + tools
-├── run.py            # CLI entry point
-├── api.py            # FastAPI server
+├── graph.py            # StateGraph + all nodes + tools
+├── run.py              # CLI entry point
+├── api.py              # FastAPI server (POST /run, POST /run/stream, GET /health)
+├── Dockerfile
+├── docker-compose.yml
 ├── pyproject.toml
 ├── .env.example
 └── .gitignore
